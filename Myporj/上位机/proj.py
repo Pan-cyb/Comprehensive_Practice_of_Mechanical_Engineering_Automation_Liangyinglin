@@ -27,15 +27,38 @@ SEGMENT_WIDTH = 6
 PACKET_LENGTH = 43
 DEFAULT_BAUDRATE = 115200
 DEFAULT_TIMEOUT = 1.0
-DEFAULT_PORT: str | None = None  # 例如 "COM3"
+DEFAULT_PORT: str | None = "COM11"
 DEFAULT_POSE = (0.0, 0.0, 181.0, 0.0, 0.0, 0.0)
+DEFAULT_CAMERA = "0"
+CAMERA_ROTATE_COUNTERCLOCKWISE_DEGREES = 8
+DEFAULT_PIXEL_PID = {
+    "kp": 0.015,
+    "ki": 0.01,
+    "kd": 0.01,
+    "output_limit": 7.0,
+    "deadzone": 4.0,
+    "send_interval": 0.08,
+    "pitch_sign": 1.0,
+    "roll_sign": -1.0,
+}
+DEFAULT_HSV_THRESHOLDS = {
+    "H min": 18,
+    "H max": 40,
+    "S min": 0,
+    "S max": 55,
+    "V min": 170,
+    "V max": 255,
+}
+DEFAULT_SHOW_MASK_WINDOW = False
+DIRECT_RUN_ENABLE_VISION = True
+DIRECT_RUN_AUTO_START = True
 POSE_LIMITS = {
     "xp": (-70.0, 70.0),
     "yp": (-60.0, 65.0),
     "zp": (168.0, 223.0),
     "yaw": (-35.0, 35.0),
-    "pitch": (-15.0, 15.0),
-    "roll": (-15.0, 15.0),
+    "pitch": (-7.0, 7.0),
+    "roll": (-7.0, 7.0),
 }
 TRACKBAR_WINDOW = "HSV Thresholds"
 VISION_WINDOW = "6RSS Visual Servo"
@@ -49,6 +72,29 @@ DLL_PATH = (
     / "Python方式"
     / "RSS6RBT_InverseDLL.dll"
 )
+
+
+def rotate_frame_counterclockwise(frame, angle_degrees: int):
+    normalized = angle_degrees % 360
+    if normalized == 0:
+        return frame
+    if normalized == 90:
+        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if normalized == 180:
+        return cv2.rotate(frame, cv2.ROTATE_180)
+    if normalized == 270:
+        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+
+    height, width = frame.shape[:2]
+    center = (width / 2.0, height / 2.0)
+    matrix = cv2.getRotationMatrix2D(center, normalized, 1.0)
+    cos_value = abs(matrix[0, 0])
+    sin_value = abs(matrix[0, 1])
+    bound_w = int((height * sin_value) + (width * cos_value))
+    bound_h = int((height * cos_value) + (width * sin_value))
+    matrix[0, 2] += (bound_w / 2.0) - center[0]
+    matrix[1, 2] += (bound_h / 2.0) - center[1]
+    return cv2.warpAffine(frame, matrix, (bound_w, bound_h))
 
 
 class CircleDetection(NamedTuple):
@@ -93,17 +139,27 @@ def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def limit_tilt_angles(pitch: float, roll: float) -> tuple[float, float]:
+    pitch = clamp(pitch, *POSE_LIMITS["pitch"])
+    roll = clamp(roll, *POSE_LIMITS["roll"])
+    if pitch != 0.0 and roll != 0.0:
+        pitch = clamp(pitch, -4.5, 4.5)
+        roll = clamp(roll, -4.5, 4.5)
+    return pitch, roll
+
+
 def make_pose(
     base_pose: Iterable[float], pitch: float, roll: float
 ) -> tuple[float, float, float, float, float, float]:
     xp, yp, zp, yaw, _, _ = base_pose
+    pitch, roll = limit_tilt_angles(pitch, roll)
     return (
         clamp(xp, *POSE_LIMITS["xp"]),
         clamp(yp, *POSE_LIMITS["yp"]),
         clamp(zp, *POSE_LIMITS["zp"]),
         clamp(yaw, *POSE_LIMITS["yaw"]),
-        clamp(pitch, *POSE_LIMITS["pitch"]),
-        clamp(roll, *POSE_LIMITS["roll"]),
+        pitch,
+        roll,
     )
 
 
@@ -241,28 +297,26 @@ def print_result(
     print(packet.decode("ascii").replace("\n", "\\n"))
 
 
-def send_packet(ser, packet: bytes) -> None:
+def send_packet(ser, packet: bytes, pose: Iterable[float] | None = None) -> None:
     ser.reset_input_buffer()
     ser.write(packet)
     ser.flush()
-    print(f"已发送 {len(packet)} 字节到串口 {ser.port}")
-    time.sleep(0.2)
+    packet_text = packet.decode("ascii", errors="replace").rstrip()
+    if pose is None:
+        print(f"TX[{ser.port}] {len(packet)}B: {packet_text}")
+    else:
+        xp, yp, zp, yaw, pitch, roll = pose
+        print(
+            f"TX[{ser.port}] pose=({xp:.1f}, {yp:.1f}, {zp:.1f}, {yaw:.1f}, {pitch:.2f}, {roll:.2f}) {len(packet)}B: {packet_text}"
+        )
     if ser.in_waiting:
         ack = ser.read(ser.in_waiting)
-        print("下位机回显:", ack.decode("ascii", errors="replace"))
-
+        print("ACK:", ack.decode("ascii", errors="replace"))
 
 def create_hsv_trackbars() -> None:
     require_opencv()
     cv2.namedWindow(TRACKBAR_WINDOW, cv2.WINDOW_NORMAL)
-    defaults = {
-        "H min": 0,
-        "H max": 179,
-        "S min": 60,
-        "S max": 255,
-        "V min": 60,
-        "V max": 255,
-    }
+    defaults = DEFAULT_HSV_THRESHOLDS
     limits = {
         "H min": 179,
         "H max": 179,
@@ -323,46 +377,15 @@ def detect_ball(frame) -> tuple[CircleDetection | None, object]:
     return CircleDetection((int(x), int(y)), int(radius)), mask
 
 
-def detect_boundary(frame) -> CircleDetection | None:
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (9, 9), 2)
-    circles = cv2.HoughCircles(
-        gray,
-        cv2.HOUGH_GRADIENT,
-        dp=1.2,
-        minDist=min(frame.shape[:2]) // 2,
-        param1=80,
-        param2=30,
-        minRadius=min(frame.shape[:2]) // 8,
-        maxRadius=min(frame.shape[:2]) // 2,
-    )
-    if circles is None:
-        return None
-
-    rounded = np.uint16(np.around(circles[0]))
-    height, width = frame.shape[:2]
-    frame_center = np.array([width / 2, height / 2])
-    best = min(
-        rounded,
-        key=lambda c: abs(c[2] - min(width, height) / 3)
-        + np.linalg.norm(np.array([c[0], c[1]]) - frame_center) * 0.2,
-    )
-    return CircleDetection((int(best[0]), int(best[1])), int(best[2]))
-
 
 def draw_detection_overlay(
     frame,
     ball: CircleDetection | None,
-    boundary: CircleDetection | None,
     target_xy: tuple[int, int] | None,
     pitch: float,
     roll: float,
     control_enabled: bool,
 ) -> None:
-    if boundary is not None:
-        cv2.circle(frame, boundary.center, boundary.radius, (255, 180, 0), 2)
-        cv2.circle(frame, boundary.center, 3, (255, 180, 0), -1)
-
     if target_xy is not None:
         cv2.drawMarker(
             frame,
@@ -427,7 +450,7 @@ def send_pose_if_ready(library, pose: Iterable[float], ser, dry_run: bool) -> No
     if dry_run:
         print_result(pose, ret, motor_angles, packet)
     elif ser is not None:
-        send_packet(ser, packet)
+        send_packet(ser, packet, pose)
 
 
 def validate_solution(ret: int, motor_angles: list[float]) -> None:
@@ -477,6 +500,8 @@ def visual_servo_loop(library, ser, args) -> None:
     require_opencv()
     camera_source = int(args.camera) if str(args.camera).isdigit() else args.camera
     cap = cv2.VideoCapture(camera_source)
+    if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开摄像头/视频源: {args.camera}")
 
@@ -512,14 +537,17 @@ def visual_servo_loop(library, ser, args) -> None:
             if not ok:
                 raise RuntimeError("读取摄像头画面失败")
 
+            frame = rotate_frame_counterclockwise(
+                frame, CAMERA_ROTATE_COUNTERCLOCKWISE_DEGREES
+            )
             ball, mask = detect_ball(frame)
-            boundary = detect_boundary(frame)
             now = time.monotonic()
             dt = now - last_pid_time
             last_pid_time = now
 
-            if target_xy is None and boundary is not None:
-                target_xy = boundary.center
+            if target_xy is None:
+                height, width = frame.shape[:2]
+                target_xy = (width // 2, height // 2)
 
             if control_enabled and ball is not None and target_xy is not None:
                 pitch, roll = pid_pixel_to_pitch_roll(
@@ -542,10 +570,11 @@ def visual_servo_loop(library, ser, args) -> None:
                 roll = 0.0
 
             draw_detection_overlay(
-                frame, ball, boundary, target_xy, pitch, roll, control_enabled
+                frame, ball, target_xy, pitch, roll, control_enabled
             )
             cv2.imshow(VISION_WINDOW, frame)
-            cv2.imshow("Ball Mask", mask)
+            if DEFAULT_SHOW_MASK_WINDOW:
+                cv2.imshow("Ball Mask", mask)
 
             key = cv2.waitKey(1) & 0xFF
             if key in {ord("q"), 27}:
@@ -575,7 +604,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("XP", "YP", "ZP", "YAW", "PITCH", "ROLL"),
         help="一次性输入目标位姿",
     )
-    parser.add_argument("--port", help="串口号，例如 COM3")
+    parser.add_argument(
+        "--port",
+        default=DEFAULT_PORT,
+        help=f"?????? COM3??????? {DEFAULT_PORT}",
+    )
     parser.add_argument(
         "--baud",
         type=int,
@@ -586,8 +619,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vision", action="store_true", help="启动视觉伺服模式")
     parser.add_argument(
         "--camera",
-        default="0",
-        help="摄像头编号或视频文件路径，默认 0",
+        default=DEFAULT_CAMERA,
+        help=f"??????????????? {DEFAULT_CAMERA}",
     )
     parser.add_argument(
         "--target",
@@ -604,37 +637,43 @@ def build_parser() -> argparse.ArgumentParser:
         metavar=("XP", "YP", "ZP", "YAW", "PITCH", "ROLL"),
         help="视觉伺服基础位姿，默认 0 0 181 0 0 0",
     )
-    parser.add_argument("--kp", type=float, default=0.035, help="像素 PID 的 Kp")
-    parser.add_argument("--ki", type=float, default=0.0, help="像素 PID 的 Ki")
-    parser.add_argument("--kd", type=float, default=0.006, help="像素 PID 的 Kd")
+    parser.add_argument(
+        "--kp", type=float, default=DEFAULT_PIXEL_PID["kp"], help="?? PID ? Kp"
+    )
+    parser.add_argument(
+        "--ki", type=float, default=DEFAULT_PIXEL_PID["ki"], help="?? PID ? Ki"
+    )
+    parser.add_argument(
+        "--kd", type=float, default=DEFAULT_PIXEL_PID["kd"], help="?? PID ? Kd"
+    )
     parser.add_argument(
         "--output-limit",
         type=float,
-        default=8.0,
+        default=DEFAULT_PIXEL_PID["output_limit"],
         help="单轴 PID 输出限制，单位 deg，最终仍限制在 pitch/roll +-15 deg",
     )
     parser.add_argument(
         "--deadzone",
         type=float,
-        default=8.0,
+        default=DEFAULT_PIXEL_PID["deadzone"],
         help="像素误差死区，进入死区后该轴输出为 0",
     )
     parser.add_argument(
         "--send-interval",
         type=float,
-        default=0.08,
+        default=DEFAULT_PIXEL_PID["send_interval"],
         help="视觉控制串口发送周期，单位秒",
     )
     parser.add_argument(
         "--pitch-sign",
         type=float,
-        default=1.0,
+        default=DEFAULT_PIXEL_PID["pitch_sign"],
         help="pitch 方向符号，方向反了设为 -1",
     )
     parser.add_argument(
         "--roll-sign",
         type=float,
-        default=-1.0,
+        default=DEFAULT_PIXEL_PID["roll_sign"],
         help="roll 方向符号，方向反了设为 1",
     )
     parser.add_argument(
@@ -655,9 +694,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def apply_direct_run_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """When launched without CLI args, start the default visual-servo workflow."""
+    if len(sys.argv) > 1:
+        return args
+
+    if DIRECT_RUN_ENABLE_VISION and args.pose is None:
+        args.vision = True
+    if args.vision and DIRECT_RUN_AUTO_START:
+        args.auto_start = True
+    return args
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    args = apply_direct_run_defaults(args)
 
     if args.list_ports:
         ports = list_available_ports()
