@@ -1,9 +1,11 @@
 ﻿from __future__ import annotations
 
 import argparse
+import ctypes as ctypelib
 import math
 import random
 import sys
+import threading
 import time
 from ctypes import POINTER, c_double, c_int, cdll, pointer
 from dataclasses import dataclass
@@ -39,27 +41,35 @@ DEFAULT_PLAYER_SPRITE = (
     r"G:\Github\Comprehensive_Practice_of_Mechanical_Engineering_Automation_Liangyinglin\Myporj\player.png"
 )
 DEFAULT_PIXEL_PID = {
-    "kp": 0.015,
+    "kp": 0.01,
     "ki": 0.01,
-    "kd": 0.01,
+    "kd": 0.005,
     "output_limit": 7.0,
     "deadzone": 4.0,
-    "send_interval": 0.03,
+    "send_interval": 0.02,
     "pitch_sign": 1.0,
     "roll_sign": -1.0,
 }
+ENABLE_TX_LOG = False
 DEFAULT_CONTROL_RESILIENCE = {
     "ball_lost_hold": 0.35,
 }
+USE_ASYNC_SERIAL_SENDER = True
 DEFAULT_GAME_PHYSICS = {
-    "gravity": 820.0,
+    "gravity": 600.0,
     "jetpack_thrust": 1400.0,
     "space_hold_grace": 0.45,
 }
 DEFAULT_GAME_CONTROL = {
-    "move_speed": 100.0,
+    "move_speed": 200.0,
     "move_hold_grace": 0.22,
     "warning_flash_duration": 0.35,
+}
+DEFAULT_PLAYER_ROI = {
+    "x_min_ratio": 0.18,
+    "x_max_ratio": 0.82,
+    "y_min_ratio": 0.14,
+    "y_max_ratio": 0.86,
 }
 DEFAULT_HSV_THRESHOLDS = {
     "H min": 18,
@@ -142,6 +152,29 @@ def resolve_display_size(
     return src_width, src_height
 
 
+def resolve_player_roi(frame_width: int, frame_height: int) -> RoiRect:
+    x_min = int(round(frame_width * DEFAULT_PLAYER_ROI["x_min_ratio"]))
+    x_max = int(round(frame_width * DEFAULT_PLAYER_ROI["x_max_ratio"]))
+    y_min = int(round(frame_height * DEFAULT_PLAYER_ROI["y_min_ratio"]))
+    y_max = int(round(frame_height * DEFAULT_PLAYER_ROI["y_max_ratio"]))
+
+    x_min = max(0, min(frame_width - 2, x_min))
+    x_max = max(x_min + 1, min(frame_width - 1, x_max))
+    y_min = max(0, min(frame_height - 2, y_min))
+    y_max = max(y_min + 1, min(frame_height - 1, y_max))
+    return RoiRect(x_min, y_min, x_max, y_max)
+
+
+def is_windows_key_down(vk_code: int) -> bool:
+    """Read real-time key state on Windows for smooth hold controls."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        return bool(ctypelib.windll.user32.GetAsyncKeyState(vk_code) & 0x8000)
+    except Exception:
+        return False
+
+
 class CircleDetection(NamedTuple):
     center: tuple[int, int]
     radius: int
@@ -171,6 +204,13 @@ class GameState:
     obstacle_spawn_time: float
     obstacles: list[Obstacle]
     game_over: bool = False
+
+
+class RoiRect(NamedTuple):
+    left: int
+    top: int
+    right: int
+    bottom: int
 
 
 @dataclass
@@ -214,8 +254,8 @@ def get_difficulty_profile(level: str) -> dict[str, float]:
     profiles = {
         "easy": {
             "chase_interval": 2.0,
-            "obstacle_speed": 180.0,
-            "spawn_interval": 2.0,
+            "obstacle_speed": 100.0,
+            "spawn_interval": 8.0,
         },
         "normal": {
             "chase_interval": 1.0,
@@ -223,7 +263,7 @@ def get_difficulty_profile(level: str) -> dict[str, float]:
             "spawn_interval": 1.5,
         },
         "hard": {
-            "chase_interval": 0.4,
+            "chase_interval": 0.6,
             "obstacle_speed": 280.0,
             "spawn_interval": 1.1,
         },
@@ -398,17 +438,70 @@ def send_packet(ser, packet: bytes, pose: Iterable[float] | None = None) -> None
     ser.reset_input_buffer()
     ser.write(packet)
     ser.flush()
-    packet_text = packet.decode("ascii", errors="replace").rstrip()
-    if pose is None:
-        print(f"TX[{ser.port}] {len(packet)}B: {packet_text}")
-    else:
-        xp, yp, zp, yaw, pitch, roll = pose
-        print(
-            f"TX[{ser.port}] pose=({xp:.1f}, {yp:.1f}, {zp:.1f}, {yaw:.1f}, {pitch:.2f}, {roll:.2f}) {len(packet)}B: {packet_text}"
+    if ENABLE_TX_LOG:
+        packet_text = packet.decode("ascii", errors="replace").rstrip()
+        if pose is None:
+            print(f"TX[{ser.port}] {len(packet)}B: {packet_text}")
+        else:
+            xp, yp, zp, yaw, pitch, roll = pose
+            print(
+                f"TX[{ser.port}] pose=({xp:.1f}, {yp:.1f}, {zp:.1f}, {yaw:.1f}, {pitch:.2f}, {roll:.2f}) {len(packet)}B: {packet_text}"
+            )
+        if ser.in_waiting:
+            ack = ser.read(ser.in_waiting)
+            print("ACK:", ack.decode("ascii", errors="replace"))
+
+
+class AsyncSerialSender:
+    def __init__(self, ser, send_interval: float) -> None:
+        self.ser = ser
+        self.send_interval = max(0.005, float(send_interval))
+        self._lock = threading.Lock()
+        self._latest: tuple[bytes, tuple[float, float, float, float, float, float]] | None = None
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_error: Exception | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="serial-sender", daemon=True
         )
-    if ser.in_waiting:
-        ack = ser.read(ser.in_waiting)
-        print("ACK:", ack.decode("ascii", errors="replace"))
+        self._thread.start()
+
+    def submit(
+        self, packet: bytes, pose: tuple[float, float, float, float, float, float]
+    ) -> None:
+        with self._lock:
+            self._latest = (packet, pose)
+
+    def _run(self) -> None:
+        next_send_at = time.monotonic()
+        while not self._stop_event.is_set():
+            payload = None
+            with self._lock:
+                payload = self._latest
+            if payload is not None:
+                packet, pose = payload
+                try:
+                    send_packet(self.ser, packet, pose)
+                except Exception as exc:
+                    self.last_error = exc
+                    self._stop_event.set()
+                    break
+            next_send_at += self.send_interval
+            sleep_for = next_send_at - time.monotonic()
+            if sleep_for > 0:
+                self._stop_event.wait(sleep_for)
+            else:
+                next_send_at = time.monotonic()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
 
 def create_hsv_trackbars() -> None:
     require_opencv()
@@ -536,13 +629,13 @@ def blend_sprite_rgba(frame, sprite, center_xy: tuple[int, int]) -> None:
 
 
 def init_game_state(
-    frame_width: int, frame_height: int, hp: int, now: float, player_x_ratio: float
+    frame_width: int, frame_height: int, hp: int, now: float, roi: RoiRect
 ) -> GameState:
-    ground_y = frame_height - 46
-    player_x_ratio = clamp(player_x_ratio, 0.05, 0.95)
+    center_x = (roi.left + roi.right) // 2
+    center_y = (roi.top + roi.bottom) // 2
     return GameState(
-        player_x=float(frame_width * player_x_ratio),
-        player_y=float(ground_y),
+        player_x=float(center_x),
+        player_y=float(center_y),
         player_vy=0.0,
         score=0.0,
         hp=hp,
@@ -563,6 +656,7 @@ def update_game_state(
     now: float,
     frame_width: int,
     frame_height: int,
+    roi: RoiRect,
     jetpack_on: bool,
     move_axis: float,
     profile: dict[str, float],
@@ -573,8 +667,8 @@ def update_game_state(
     if state.game_over:
         return
 
-    ground_y = frame_height - 46
-    top_y = 26
+    ground_y = roi.bottom
+    top_y = roi.top
     player_half = 14
 
     # Jetpack mode: hold space to continuously generate upward acceleration.
@@ -590,7 +684,9 @@ def update_game_state(
         state.player_vy = 0.0
 
     state.player_x += move_axis * move_speed * dt
-    state.player_x = clamp(state.player_x, float(player_half), float(frame_width - player_half))
+    state.player_x = clamp(
+        state.player_x, float(roi.left + player_half), float(roi.right - player_half)
+    )
 
     spawn_interval = profile["spawn_interval"]
     obstacle_speed = profile["obstacle_speed"]
@@ -598,7 +694,7 @@ def update_game_state(
         height = random.randint(24, 56)
         width = random.randint(14, 22)
         obstacle = Obstacle(
-            x=float(frame_width + 10),
+            x=float(roi.right + 10),
             y=float(ground_y - height),
             width=width,
             height=height,
@@ -684,15 +780,17 @@ def handle_ball_hit_player(
 def draw_game_overlay(
     frame,
     state: GameState,
+    roi: RoiRect,
     level: str,
     chase_interval: float,
     attack_radius: float,
     player_sprite=None,
 ) -> None:
     height, width = frame.shape[:2]
-    ground_y = height - 32
+    ground_y = roi.bottom
 
-    cv2.line(frame, (0, ground_y), (width - 1, ground_y), (90, 90, 90), 2)
+    cv2.rectangle(frame, (roi.left, roi.top), (roi.right, roi.bottom), (120, 120, 120), 2)
+    cv2.line(frame, (roi.left, ground_y), (roi.right, ground_y), (90, 90, 90), 2)
 
     for obstacle in state.obstacles:
         p1 = (int(obstacle.x), int(obstacle.y))
@@ -706,7 +804,7 @@ def draw_game_overlay(
     if player_sprite is not None:
         blend_sprite_rgba(frame, player_sprite, player_center)
     else:
-        cv2.circle(frame, player_center, 14, player_color, -1)
+        cv2.circle(frame, player_center, 10, player_color, -1)
     cv2.circle(frame, player_center, int(attack_radius), (0, 180, 255), 1)
 
     chase_text = "continuous" if chase_interval <= 0 else f"{chase_interval:.2f}s"
@@ -829,10 +927,17 @@ def draw_detection_overlay(
         )
 
 
-def send_pose_if_ready(library, pose: Iterable[float], ser, dry_run: bool) -> None:
+def build_packet_for_pose(
+    library, pose: Iterable[float]
+) -> tuple[int, list[float], bytes]:
     ret, motor_angles = solve_inverse(library, pose)
     validate_solution(ret, motor_angles)
     packet = build_serial_packet(motor_angles)
+    return ret, motor_angles, packet
+
+
+def send_pose_if_ready(library, pose: Iterable[float], ser, dry_run: bool) -> None:
+    ret, motor_angles, packet = build_packet_for_pose(library, pose)
     if dry_run:
         print_result(pose, ret, motor_angles, packet)
     elif ser is not None:
@@ -901,7 +1006,6 @@ def visual_servo_loop(library, ser, args) -> None:
     pitch = 0.0
     roll = 0.0
     last_pid_time = time.monotonic()
-    last_send_time = 0.0
     last_ball_seen_time = -999.0
     last_valid_pitch = 0.0
     last_valid_roll = 0.0
@@ -926,6 +1030,10 @@ def visual_servo_loop(library, ser, args) -> None:
     game_mode = args.game_mode
     player_sprite = None
     window_size_applied = False
+    serial_sender: AsyncSerialSender | None = None
+    if ser is not None and not args.dry_run and USE_ASYNC_SERIAL_SENDER:
+        serial_sender = AsyncSerialSender(ser, args.send_interval)
+        serial_sender.start()
     if game_mode:
         player_sprite = load_player_sprite(args.player_sprite, args.player_sprite_size)
 
@@ -950,6 +1058,8 @@ def visual_servo_loop(library, ser, args) -> None:
 
     try:
         while True:
+            if serial_sender is not None and serial_sender.last_error is not None:
+                raise RuntimeError(f"串口发送线程异常: {serial_sender.last_error}")
             ok, frame = cap.read()
             if not ok:
                 raise RuntimeError("读取摄像头画面失败")
@@ -974,19 +1084,27 @@ def visual_servo_loop(library, ser, args) -> None:
             last_pid_time = now
 
             height, width = frame.shape[:2]
+            player_roi = resolve_player_roi(width, height)
             if game_mode and game_state is None:
                 game_state = init_game_state(
                     width,
                     height,
                     hp=args.player_hp,
                     now=now,
-                    player_x_ratio=args.player_x_ratio,
+                    roi=player_roi,
                 )
 
             if game_mode and game_state is not None:
-                jetpack_on = (now - last_space_input_time) <= args.space_hold_grace
-                move_left_on = (now - last_left_input_time) <= args.move_hold_grace
-                move_right_on = (now - last_right_input_time) <= args.move_hold_grace
+                # Prefer real-time key states on Windows to avoid segmented movement caused by waitKey repeats.
+                jetpack_on = is_windows_key_down(0x20) or (
+                    (now - last_space_input_time) <= args.space_hold_grace
+                )
+                move_left_on = is_windows_key_down(0x41) or (
+                    (now - last_left_input_time) <= args.move_hold_grace
+                )
+                move_right_on = is_windows_key_down(0x44) or (
+                    (now - last_right_input_time) <= args.move_hold_grace
+                )
                 move_axis = (-1.0 if move_left_on else 0.0) + (
                     1.0 if move_right_on else 0.0
                 )
@@ -996,6 +1114,7 @@ def visual_servo_loop(library, ser, args) -> None:
                     now=now,
                     frame_width=width,
                     frame_height=height,
+                    roi=player_roi,
                     jetpack_on=jetpack_on,
                     move_axis=move_axis,
                     profile=difficulty_profile,
@@ -1045,10 +1164,13 @@ def visual_servo_loop(library, ser, args) -> None:
                     pitch = 0.0
                     roll = 0.0
 
-                if should_send and now - last_send_time >= args.send_interval:
+                if should_send:
                     pose = make_pose(base_pose, pitch, roll)
-                    send_pose_if_ready(library, pose, ser, args.dry_run)
-                    last_send_time = now
+                    if serial_sender is not None:
+                        _ret, _motor_angles, packet = build_packet_for_pose(library, pose)
+                        serial_sender.submit(packet, pose)
+                    else:
+                        send_pose_if_ready(library, pose, ser, args.dry_run)
             elif ball is None:
                 pid_x.reset()
                 pid_y.reset()
@@ -1059,6 +1181,7 @@ def visual_servo_loop(library, ser, args) -> None:
                 draw_game_overlay(
                     frame,
                     game_state,
+                    player_roi,
                     level=args.difficulty,
                     chase_interval=chase_interval,
                     attack_radius=args.attack_radius,
@@ -1089,7 +1212,7 @@ def visual_servo_loop(library, ser, args) -> None:
                     height,
                     hp=args.player_hp,
                     now=time.monotonic(),
-                    player_x_ratio=args.player_x_ratio,
+                    roi=player_roi,
                 )
                 last_space_input_time = -999.0
                 last_left_input_time = -999.0
@@ -1127,6 +1250,8 @@ def visual_servo_loop(library, ser, args) -> None:
                 roll = 0.0
                 print("PID 已重置")
     finally:
+        if serial_sender is not None:
+            serial_sender.stop()
         cap.release()
         cv2.destroyAllWindows()
 
@@ -1282,7 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--player-sprite-size",
         type=int,
-        default=72,
+        default=50,
         help="角色 PNG 渲染尺寸（像素）",
     )
     parser.add_argument(
