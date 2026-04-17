@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes as ctypelib
+import json
 import math
 import random
 import sys
@@ -40,6 +41,9 @@ DISPLAY_TARGET_HEIGHT: int | None = None
 DEFAULT_PLAYER_SPRITE = (
     r"G:\Github\Comprehensive_Practice_of_Mechanical_Engineering_Automation_Liangyinglin\Myporj\player.png"
 )
+LEADERBOARD_FILE = Path(__file__).resolve().parent / "leaderboard.json"
+LEADERBOARD_KEEP_MAX = 200
+LEADERBOARD_SHOW_TOP = 10
 DEFAULT_PIXEL_PID = {
     "kp": 0.01,
     "ki": 0.01,
@@ -64,6 +68,16 @@ DEFAULT_GAME_CONTROL = {
     "move_speed": 200.0,
     "move_hold_grace": 0.22,
     "warning_flash_duration": 0.35,
+}
+DEFAULT_GAMEPLAY = {
+    "obstacle_speed": 100.0,
+    "spawn_interval": 8.0,
+}
+DEFAULT_DYNAMIC_CHASE = {
+    "initial_interval": 2.0,
+    "step_every_seconds": 15.0,
+    "decrease_per_step": 0.5,
+    "min_interval": 0.2,
 }
 DEFAULT_PLAYER_ROI = {
     "x_min_ratio": 0.18,
@@ -175,6 +189,68 @@ def is_windows_key_down(vk_code: int) -> bool:
         return False
 
 
+def normalize_player_name(raw_name: str | None) -> str:
+    name = (raw_name or "").strip()
+    if not name:
+        return "Player"
+    return name[:24]
+
+
+def prompt_player_name(default_name: str = "Player") -> str:
+    try:
+        raw = input(f"请输入玩家名（直接回车为 {default_name}）: ").strip()
+    except Exception:
+        return default_name
+    return normalize_player_name(raw or default_name)
+
+
+def load_leaderboard(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not isinstance(data, list):
+        return []
+
+    rows: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name = normalize_player_name(str(item.get("name", "Player")))
+        survive = float(item.get("survive", 0.0))
+        timestamp = str(item.get("timestamp", ""))
+        rows.append({"name": name, "survive": max(0.0, survive), "timestamp": timestamp})
+    rows.sort(key=lambda row: row["survive"], reverse=True)
+    return rows
+
+
+def save_leaderboard(path: Path, rows: list[dict]) -> None:
+    try:
+        path.write_text(
+            json.dumps(rows[:LEADERBOARD_KEEP_MAX], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        print(f"写入排行榜失败: {exc}")
+
+
+def append_leaderboard_record(path: Path, player_name: str, survive_seconds: float) -> list[dict]:
+    rows = load_leaderboard(path)
+    rows.append(
+        {
+            "name": normalize_player_name(player_name),
+            "survive": float(max(0.0, survive_seconds)),
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        }
+    )
+    rows.sort(key=lambda row: row["survive"], reverse=True)
+    rows = rows[:LEADERBOARD_KEEP_MAX]
+    save_leaderboard(path, rows)
+    return rows
+
+
 class CircleDetection(NamedTuple):
     center: tuple[int, int]
     radius: int
@@ -203,6 +279,7 @@ class GameState:
     warning_flash_until: float
     obstacle_spawn_time: float
     obstacles: list[Obstacle]
+    result_logged: bool
     game_over: bool = False
 
 
@@ -250,30 +327,15 @@ def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def get_difficulty_profile(level: str) -> dict[str, float]:
-    profiles = {
-        "easy": {
-            "chase_interval": 2.0,
-            "obstacle_speed": 100.0,
-            "spawn_interval": 8.0,
-        },
-        "normal": {
-            "chase_interval": 1.0,
-            "obstacle_speed": 230.0,
-            "spawn_interval": 1.5,
-        },
-        "hard": {
-            "chase_interval": 0.6,
-            "obstacle_speed": 280.0,
-            "spawn_interval": 1.1,
-        },
-        "insane": {
-            "chase_interval": 0.0,
-            "obstacle_speed": 340.0,
-            "spawn_interval": 0.8,
-        },
-    }
-    return profiles[level]
+def compute_dynamic_chase_interval(
+    survival_seconds: float, initial_interval: float
+) -> float:
+    step_seconds = max(1.0, float(DEFAULT_DYNAMIC_CHASE["step_every_seconds"]))
+    decrease = max(0.0, float(DEFAULT_DYNAMIC_CHASE["decrease_per_step"]))
+    min_interval = max(0.0, float(DEFAULT_DYNAMIC_CHASE["min_interval"]))
+    steps = int(max(0.0, survival_seconds) // step_seconds)
+    interval = initial_interval - steps * decrease
+    return max(min_interval, interval)
 
 
 def limit_tilt_angles(pitch: float, roll: float) -> tuple[float, float]:
@@ -646,6 +708,7 @@ def init_game_state(
         warning_flash_until=0.0,
         obstacle_spawn_time=now,
         obstacles=[],
+        result_logged=False,
         game_over=False,
     )
 
@@ -781,7 +844,8 @@ def draw_game_overlay(
     frame,
     state: GameState,
     roi: RoiRect,
-    level: str,
+    player_name: str,
+    leaderboard_rows: list[dict] | None,
     chase_interval: float,
     attack_radius: float,
     player_sprite=None,
@@ -810,10 +874,10 @@ def draw_game_overlay(
     chase_text = "continuous" if chase_interval <= 0 else f"{chase_interval:.2f}s"
     cv2.putText(
         frame,
-        f"GAME [{level.upper()}] survive:{state.score:.1f}s lock:{chase_text}",
+        f"GAME player:{player_name} survive:{state.score:.1f}s lock:{chase_text}",
         (12, 58),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
+        0.58,
         (255, 255, 255),
         2,
         cv2.LINE_AA,
@@ -835,7 +899,7 @@ def draw_game_overlay(
     if state.game_over:
         cv2.putText(
             frame,
-            "GAME OVER (press any key to restart)",
+            "GAME OVER (enter new name and press ENTER)",
             (max(12, width // 2 - 230), max(40, height // 2)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.9,
@@ -843,6 +907,42 @@ def draw_game_overlay(
             2,
             cv2.LINE_AA,
         )
+        top_rows = (leaderboard_rows or [])[:LEADERBOARD_SHOW_TOP]
+        panel_x = max(12, width - 360)
+        panel_y = 110
+        cv2.putText(
+            frame,
+            f"TOP {LEADERBOARD_SHOW_TOP} LEADERBOARD",
+            (panel_x, panel_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (0, 220, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        if not top_rows:
+            cv2.putText(
+                frame,
+                "No records yet",
+                (panel_x, panel_y + 26),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (220, 220, 220),
+                1,
+                cv2.LINE_AA,
+            )
+        for idx, row in enumerate(top_rows, start=1):
+            line = f"{idx:>2}. {row['name']:<10} {row['survive']:.2f}s"
+            cv2.putText(
+                frame,
+                line,
+                (panel_x, panel_y + 26 + idx * 22),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.50,
+                (240, 240, 240),
+                1,
+                cv2.LINE_AA,
+            )
 
 
 def draw_detection_overlay(
@@ -925,6 +1025,53 @@ def draw_detection_overlay(
             1,
             cv2.LINE_AA,
         )
+
+
+def draw_name_entry_overlay(frame, current_text: str) -> None:
+    height, width = frame.shape[:2]
+    panel_w = min(700, max(420, width - 80))
+    panel_h = 180
+    x1 = max(20, (width - panel_w) // 2)
+    y1 = max(20, (height - panel_h) // 2)
+    x2 = x1 + panel_w
+    y2 = y1 + panel_h
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (18, 18, 18), -1)
+    cv2.addWeighted(overlay, 0.72, frame, 0.28, 0.0, frame)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 255), 2)
+
+    cv2.putText(
+        frame,
+        "ENTER PLAYER NAME",
+        (x1 + 22, y1 + 44),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (0, 220, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    shown = current_text if current_text else "_"
+    cv2.putText(
+        frame,
+        shown,
+        (x1 + 24, y1 + 92),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.95,
+        (240, 240, 240),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        "Type name, ENTER to start, BACKSPACE to delete",
+        (x1 + 24, y1 + 132),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.56,
+        (210, 210, 210),
+        1,
+        cv2.LINE_AA,
+    )
 
 
 def build_packet_for_pose(
@@ -1017,12 +1164,13 @@ def visual_servo_loop(library, ser, args) -> None:
     pid_y = PixelPidController(
         args.kp, args.ki, args.kd, args.output_limit, args.deadzone
     )
-    difficulty_profile = get_difficulty_profile(args.difficulty)
-    chase_interval = (
+    gameplay_profile = DEFAULT_GAMEPLAY
+    initial_chase_interval = (
         args.chase_interval
         if args.chase_interval is not None
-        else difficulty_profile["chase_interval"]
+        else float(DEFAULT_DYNAMIC_CHASE["initial_interval"])
     )
+    chase_interval = initial_chase_interval
     game_state: GameState | None = None
     last_space_input_time = -999.0
     last_left_input_time = -999.0
@@ -1036,6 +1184,11 @@ def visual_servo_loop(library, ser, args) -> None:
         serial_sender.start()
     if game_mode:
         player_sprite = load_player_sprite(args.player_sprite, args.player_sprite_size)
+    player_name = normalize_player_name(args.player_name) if args.player_name else ""
+    name_input_buffer = player_name
+    name_entry_active = game_mode and not bool(player_name)
+    game_started = (not game_mode) or (not name_entry_active)
+    leaderboard_rows = load_leaderboard(LEADERBOARD_FILE)
 
     def on_mouse(event, x, y, _flags, _param) -> None:
         nonlocal target_xy
@@ -1052,6 +1205,13 @@ def visual_servo_loop(library, ser, args) -> None:
     print("视觉伺服已启动：左键点击目标点，r 重置 PID，q/ESC 退出。")
     if args.game_mode:
         print("游戏模式已开启：按住 space 上升，A/D 左右移动，c 启停控制。")
+        print(
+            "动态难度：每"
+            f"{DEFAULT_DYNAMIC_CHASE['step_every_seconds']:.0f}s "
+            f"锁定间隔减少 {DEFAULT_DYNAMIC_CHASE['decrease_per_step']:.2f}s"
+        )
+        if name_entry_active:
+            print("请在画面输入玩家名并按回车开始。")
     else:
         print("普通模式：space 启停控制。")
     print("HSV 阈值可在单独窗口拖动；如果 pitch/roll 方向反了，调整 --pitch-sign 或 --roll-sign。")
@@ -1085,7 +1245,7 @@ def visual_servo_loop(library, ser, args) -> None:
 
             height, width = frame.shape[:2]
             player_roi = resolve_player_roi(width, height)
-            if game_mode and game_state is None:
+            if game_mode and game_started and game_state is None:
                 game_state = init_game_state(
                     width,
                     height,
@@ -1094,7 +1254,10 @@ def visual_servo_loop(library, ser, args) -> None:
                     roi=player_roi,
                 )
 
-            if game_mode and game_state is not None:
+            if game_mode and game_started and game_state is not None:
+                chase_interval = compute_dynamic_chase_interval(
+                    game_state.score, initial_chase_interval
+                )
                 # Prefer real-time key states on Windows to avoid segmented movement caused by waitKey repeats.
                 jetpack_on = is_windows_key_down(0x20) or (
                     (now - last_space_input_time) <= args.space_hold_grace
@@ -1117,7 +1280,7 @@ def visual_servo_loop(library, ser, args) -> None:
                     roi=player_roi,
                     jetpack_on=jetpack_on,
                     move_axis=move_axis,
-                    profile=difficulty_profile,
+                    profile=gameplay_profile,
                     gravity=args.gravity,
                     jetpack_thrust=args.jetpack_thrust,
                     move_speed=args.move_speed,
@@ -1134,11 +1297,16 @@ def visual_servo_loop(library, ser, args) -> None:
                 )
                 if target_updated:
                     game_state.warning_flash_until = now + args.warning_flash_duration
+                if game_state.game_over and not game_state.result_logged:
+                    leaderboard_rows = append_leaderboard_record(
+                        LEADERBOARD_FILE, player_name, game_state.score
+                    )
+                    game_state.result_logged = True
             elif target_xy is None:
                 target_xy = (width // 2, height // 2)
 
             should_send = False
-            if control_enabled and target_xy is not None:
+            if control_enabled and target_xy is not None and ((not game_mode) or game_started):
                 if ball is not None:
                     pitch, roll = pid_pixel_to_pitch_roll(
                         target_xy,
@@ -1182,11 +1350,14 @@ def visual_servo_loop(library, ser, args) -> None:
                     frame,
                     game_state,
                     player_roi,
-                    level=args.difficulty,
+                    player_name=player_name,
+                    leaderboard_rows=leaderboard_rows,
                     chase_interval=chase_interval,
                     attack_radius=args.attack_radius,
                     player_sprite=player_sprite,
                 )
+            if game_mode and name_entry_active:
+                draw_name_entry_overlay(frame, name_input_buffer)
             draw_detection_overlay(
                 frame,
                 ball,
@@ -1205,23 +1376,31 @@ def visual_servo_loop(library, ser, args) -> None:
                 game_mode
                 and game_state is not None
                 and game_state.game_over
-                and key != 255
+                and not name_entry_active
             ):
-                game_state = init_game_state(
-                    width,
-                    height,
-                    hp=args.player_hp,
-                    now=time.monotonic(),
-                    roi=player_roi,
-                )
-                last_space_input_time = -999.0
-                last_left_input_time = -999.0
-                last_right_input_time = -999.0
-                pid_x.reset()
-                pid_y.reset()
-                pitch = 0.0
-                roll = 0.0
-                print("游戏状态已重置")
+                name_entry_active = True
+                game_started = False
+                name_input_buffer = ""
+                target_xy = None
+                print("本局结束，请输入新玩家名并回车开始下一局。")
+            if game_mode and name_entry_active:
+                if key in {27, ord("q")}:
+                    break
+                if key in {13, 10}:  # Enter
+                    player_name = normalize_player_name(name_input_buffer or "Player")
+                    name_entry_active = False
+                    game_started = True
+                    game_state = None
+                    target_xy = None
+                    pid_x.reset()
+                    pid_y.reset()
+                    pitch = 0.0
+                    roll = 0.0
+                    print(f"玩家名: {player_name}，游戏开始。")
+                elif key in {8, 127}:  # Backspace
+                    name_input_buffer = name_input_buffer[:-1]
+                elif 32 <= key <= 126 and len(name_input_buffer) < 24:
+                    name_input_buffer += chr(key)
                 continue
             if key in {ord("q"), 27}:
                 break
@@ -1367,13 +1546,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--difficulty",
         choices=["easy", "normal", "hard", "insane"],
         default="easy",
-        help="游戏难度，影响追击下发间隔与障碍速度",
+        help="已弃用：当前版本使用按时间自动变难",
     )
     parser.add_argument(
         "--chase-interval",
         type=float,
         default=None,
-        help="追击控制下发间隔(秒)；目标点仍会每帧跟随角色",
+        help="初始锁定间隔(秒)；后续将按动态规则随时间下降",
     )
     parser.add_argument(
         "--attack-radius",
@@ -1403,6 +1582,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--player-sprite",
         default=DEFAULT_PLAYER_SPRITE,
         help="角色 PNG 路径（建议透明背景）",
+    )
+    parser.add_argument(
+        "--player-name",
+        default=None,
+        help="玩家名；不填则启动游戏模式时在终端输入",
     )
     parser.add_argument(
         "--player-sprite-size",
